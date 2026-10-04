@@ -31,13 +31,10 @@ LEAD_APPROACH_T_FOLLOW_BUFFER = 0.5
 LEAD_APPROACH_MIN_DISTANCE = 12.0
 LEAD_APPROACH_MIN_DISTANCE_MARGIN = 12.0
 LEAD_APPROACH_DISTANCE_MARGIN_TIME = 8.0
-LEAD_APPROACH_RISK_FOR_HOLD = 0.35
-LEAD_APPROACH_HOLD_ACCEL = 0.2
-LEAD_APPROACH_BRAKE_START_CLOSING_SPEED = 1.2
-LEAD_APPROACH_BRAKE_FULL_CLOSING_SPEED = 3.0
-LEAD_APPROACH_DECEL_SCALE = 0.75
-LEAD_APPROACH_DECEL_MAX = 0.65
-LEAD_APPROACH_BRAKE_DISTANCE_FLOOR = 4.0
+LEAD_APPROACH_ACCEL_PENALTY = 0.10
+LEAD_APPROACH_PENALTY_RAMP_IN = 1.0
+LEAD_APPROACH_PENALTY_HOLD = 2.0
+LEAD_APPROACH_PENALTY_RAMP_OUT = 2.0
 LEAD_APPROACH_DISTANCE_FILTER_RC = 0.25
 LEAD_APPROACH_V_REL_FILTER_RC = 0.25
 LEAD_APPROACH_FILTER_RESET_DISTANCE = 10.0
@@ -65,13 +62,12 @@ def limit_accel_in_turns(v_ego, angle_steers, a_target, CP):
 
   return [a_target[0], min(a_target[1], a_x_allowed)]
 
-def limit_accel_for_lead_approach(v_ego, radar_state, personality, accel_limits, _accel_coast):
+def is_lead_approach_detected(v_ego, radar_state, personality):
   if v_ego < LEAD_APPROACH_MIN_SPEED:
-    return accel_limits, False
+    return False
 
   t_follow = get_T_FOLLOW(personality)
   desired_distance = max(LEAD_APPROACH_MIN_DISTANCE, v_ego * (t_follow + LEAD_APPROACH_T_FOLLOW_BUFFER))
-  lead_accel_cap = accel_limits[1]
 
   # radarState also carries model-only leads on radarless cars, with lead.radar set to False.
   for lead in (radar_state.leadOne, radar_state.leadTwo):
@@ -90,24 +86,46 @@ def limit_accel_for_lead_approach(v_ego, radar_state, personality, accel_limits,
     distance_risk = float(np.interp(distance_error, [0.0, distance_margin], [1.0, 0.0]))
 
     risk = max(ttc_risk, distance_risk)
-    if risk <= 0.0:
-      continue
+    if risk > 0.0:
+      return True
 
-    brake_distance = max(distance_error, LEAD_APPROACH_BRAKE_DISTANCE_FLOOR)
-    closing_brake_scale = float(np.interp(closing_speed,
-                                          [LEAD_APPROACH_BRAKE_START_CLOSING_SPEED, LEAD_APPROACH_BRAKE_FULL_CLOSING_SPEED],
-                                          [0.0, 1.0]))
-    needed_decel = closing_speed**2 / (2.0 * brake_distance)
-    target_decel = min(needed_decel * closing_brake_scale * LEAD_APPROACH_DECEL_SCALE, LEAD_APPROACH_DECEL_MAX)
+  return False
 
-    hold_limit = max(accel_limits[0], LEAD_APPROACH_HOLD_ACCEL)
-    brake_limit = min(hold_limit, max(accel_limits[0], -target_decel))
-    cap = float(np.interp(risk, [0.0, LEAD_APPROACH_RISK_FOR_HOLD, 1.0],
-                          [accel_limits[1], hold_limit, brake_limit]))
-    lead_accel_cap = min(lead_accel_cap, cap)
 
-  lead_approach_active = lead_accel_cap < accel_limits[1] - 1e-3
-  return [accel_limits[0], min(accel_limits[1], lead_accel_cap)], lead_approach_active
+class LeadApproachAccelPenalty:
+  def __init__(self, dt):
+    self.dt = dt
+    self.blend = 0.0
+    self.hold_timer = 0.0
+
+  @property
+  def active(self):
+    return self.blend > 0.0
+
+  def reset(self):
+    self.blend = 0.0
+    self.hold_timer = 0.0
+
+  def update(self, detected):
+    if detected:
+      self.hold_timer = LEAD_APPROACH_PENALTY_HOLD
+      penalty_requested = True
+    else:
+      penalty_requested = self.hold_timer > 0.0
+      self.hold_timer = max(0.0, self.hold_timer - self.dt)
+
+    ramp_time = LEAD_APPROACH_PENALTY_RAMP_IN if penalty_requested else LEAD_APPROACH_PENALTY_RAMP_OUT
+    max_blend_step = self.dt / ramp_time
+    blend_error = float(penalty_requested) - self.blend
+    self.blend += float(np.clip(blend_error, -max_blend_step, max_blend_step))
+    self.blend = float(np.clip(self.blend, 0.0, 1.0))
+    return self.blend
+
+  def apply(self, accel):
+    if accel <= 0.0:
+      return accel
+
+    return accel * (1.0 - LEAD_APPROACH_ACCEL_PENALTY * self.blend)
 
 
 class LongitudinalPlanner(LongitudinalPlannerSP):
@@ -125,6 +143,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.output_a_target = 0.0
     self.output_should_stop = False
     self.lead_approach_active = False
+    self.lead_approach_accel_penalty = LeadApproachAccelPenalty(self.dt)
     self.lead_approach_d_rel_filters = [FirstOrderFilter(0.0, LEAD_APPROACH_DISTANCE_FILTER_RC, self.dt, initialized=False) for _ in range(2)]
     self.lead_approach_v_rel_filters = [FirstOrderFilter(0.0, LEAD_APPROACH_V_REL_FILTER_RC, self.dt, initialized=False) for _ in range(2)]
     self.lead_approach_track_ids = [None, None]
@@ -263,13 +282,21 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       output_a_target = output_a_target_mpc
       self.output_should_stop = output_should_stop_mpc
 
-    lead_approach_radar_state = self.get_filtered_lead_approach_radar_state(sm['radarState'])
-    accel_clip, self.lead_approach_active = limit_accel_for_lead_approach(
-      v_ego, lead_approach_radar_state, sm['selfdriveState'].personality, accel_clip, accel_coast
-    )
     for idx in range(2):
       accel_clip[idx] = np.clip(accel_clip[idx], self.prev_accel_clip[idx] - 0.05, self.prev_accel_clip[idx] + 0.05)
-    self.output_a_target = np.clip(output_a_target, accel_clip[0], accel_clip[1])
+    clipped_a_target = float(np.clip(output_a_target, accel_clip[0], accel_clip[1]))
+
+    lead_approach_radar_state = self.get_filtered_lead_approach_radar_state(sm['radarState'])
+    lead_approach_detected = is_lead_approach_detected(
+      v_ego, lead_approach_radar_state, sm['selfdriveState'].personality
+    )
+    if reset_state:
+      self.lead_approach_accel_penalty.reset()
+    else:
+      self.lead_approach_accel_penalty.update(lead_approach_detected)
+
+    self.output_a_target = self.lead_approach_accel_penalty.apply(clipped_a_target)
+    self.lead_approach_active = self.lead_approach_accel_penalty.active
     self.prev_accel_clip = accel_clip
 
   def publish(self, sm, pm):
