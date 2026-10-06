@@ -87,9 +87,18 @@ class CruiseLayout(Widget):
       description=tr("Enable toggle to allow the model to determine when to use sunnypilot ACC or sunnypilot End to End Longitudinal."),
       param="DynamicExperimentalControl")
 
+    self.lead_approach_accel_penalty = option_item_sp(
+      title=tr("Lead Approach Acceleration Reduction"),
+      description=tr("Reduces positive acceleration while approaching a lead vehicle. Braking requests are never reduced."),
+      param="LeadApproachAccelPenalty",
+      min_value=0, max_value=30, value_change_step=1,
+      label_callback=lambda value: f"{value} %",
+      inline=True)
+
     items = [
       self.icbm_toggle,
       self.dec_toggle,
+      self.lead_approach_accel_penalty,
       self.scc_v_toggle,
       self.scc_m_toggle,
       self.custom_acc_toggle,
@@ -145,6 +154,7 @@ class CruiseLayout(Widget):
       if has_long or has_icbm:
         self.custom_acc_toggle.action_item.set_enabled(((has_long and not ui_state.CP.pcmCruise) or has_icbm) and ui_state.is_offroad())
         self.dec_toggle.action_item.set_enabled(has_long)
+        self.lead_approach_accel_penalty.action_item.set_enabled(has_long)
         self.scc_v_toggle.action_item.set_enabled(True)
         self.scc_m_toggle.action_item.set_enabled(True)
       else:
@@ -154,12 +164,14 @@ class CruiseLayout(Widget):
         ui_state.params.remove("SmartCruiseControlMap")
         self.custom_acc_toggle.action_item.set_enabled(False)
         self.dec_toggle.action_item.set_enabled(False)
+        self.lead_approach_accel_penalty.action_item.set_enabled(False)
         self.scc_v_toggle.action_item.set_enabled(False)
         self.scc_m_toggle.action_item.set_enabled(False)
 
     else:
       has_icbm = has_long = False
       self.icbm_toggle.action_item.set_enabled(False)
+      self.lead_approach_accel_penalty.action_item.set_enabled(False)
       self.icbm_toggle.set_description(tr(ONROAD_ONLY_DESCRIPTION))
 
     show_custom_acc_desc = False

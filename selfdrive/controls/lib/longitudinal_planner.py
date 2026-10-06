@@ -7,6 +7,7 @@ import cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
@@ -16,6 +17,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 
 A_CRUISE_MAX_VALS = [1.6, 1.2, 0.8, 0.6]
@@ -31,7 +33,9 @@ LEAD_APPROACH_T_FOLLOW_BUFFER = 0.5
 LEAD_APPROACH_MIN_DISTANCE = 12.0
 LEAD_APPROACH_MIN_DISTANCE_MARGIN = 12.0
 LEAD_APPROACH_DISTANCE_MARGIN_TIME = 8.0
-LEAD_APPROACH_ACCEL_PENALTY = 0.10
+LEAD_APPROACH_ACCEL_PENALTY_MIN = 0
+LEAD_APPROACH_ACCEL_PENALTY_MAX = 30
+LEAD_APPROACH_ACCEL_PENALTY_RATE = 0.10
 LEAD_APPROACH_PENALTY_RAMP_IN = 1.0
 LEAD_APPROACH_PENALTY_HOLD = 2.0
 LEAD_APPROACH_PENALTY_RAMP_OUT = 2.0
@@ -93,8 +97,10 @@ def is_lead_approach_detected(v_ego, radar_state, personality):
 
 
 class LeadApproachAccelPenalty:
-  def __init__(self, dt):
+  def __init__(self, dt, max_penalty):
     self.dt = dt
+    self.max_penalty = float(np.clip(max_penalty, 0.0, 1.0))
+    self.target_max_penalty = self.max_penalty
     self.blend = 0.0
     self.hold_timer = 0.0
 
@@ -106,7 +112,14 @@ class LeadApproachAccelPenalty:
     self.blend = 0.0
     self.hold_timer = 0.0
 
+  def set_max_penalty(self, max_penalty):
+    self.target_max_penalty = float(np.clip(max_penalty, 0.0, 1.0))
+
   def update(self, detected):
+    max_penalty_step = LEAD_APPROACH_ACCEL_PENALTY_RATE * self.dt
+    max_penalty_error = self.target_max_penalty - self.max_penalty
+    self.max_penalty += float(np.clip(max_penalty_error, -max_penalty_step, max_penalty_step))
+
     if detected:
       self.hold_timer = LEAD_APPROACH_PENALTY_HOLD
       penalty_requested = True
@@ -125,15 +138,17 @@ class LeadApproachAccelPenalty:
     if accel <= 0.0:
       return accel
 
-    return accel * (1.0 - LEAD_APPROACH_ACCEL_PENALTY * self.blend)
+    return accel * (1.0 - self.max_penalty * self.blend)
 
 
 class LongitudinalPlanner(LongitudinalPlannerSP):
   def __init__(self, CP, CP_SP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
+    self.params = Params()
     self.mpc = LongitudinalMpc(dt=dt)
     LongitudinalPlannerSP.__init__(self, self.CP, CP_SP, self.mpc)
     self.fcw = False
+    self.frame = -1
     self.dt = dt
     self.allow_throttle = True
 
@@ -143,7 +158,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.output_a_target = 0.0
     self.output_should_stop = False
     self.lead_approach_active = False
-    self.lead_approach_accel_penalty = LeadApproachAccelPenalty(self.dt)
+    lead_approach_max_penalty = get_sanitize_int_param(
+      "LeadApproachAccelPenalty", LEAD_APPROACH_ACCEL_PENALTY_MIN, LEAD_APPROACH_ACCEL_PENALTY_MAX, self.params
+    ) / 100.0
+    self.lead_approach_accel_penalty = LeadApproachAccelPenalty(self.dt, lead_approach_max_penalty)
     self.lead_approach_d_rel_filters = [FirstOrderFilter(0.0, LEAD_APPROACH_DISTANCE_FILTER_RC, self.dt, initialized=False) for _ in range(2)]
     self.lead_approach_v_rel_filters = [FirstOrderFilter(0.0, LEAD_APPROACH_V_REL_FILTER_RC, self.dt, initialized=False) for _ in range(2)]
     self.lead_approach_track_ids = [None, None]
@@ -200,7 +218,14 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     return SimpleNamespace(leadOne=filtered_leads[0], leadTwo=filtered_leads[1])
 
   def update(self, sm):
+    self.frame += 1
     LongitudinalPlannerSP.update(self, sm)
+
+    if self.frame % int(PARAMS_UPDATE_PERIOD / self.dt) == 0:
+      lead_approach_max_penalty = get_sanitize_int_param(
+        "LeadApproachAccelPenalty", LEAD_APPROACH_ACCEL_PENALTY_MIN, LEAD_APPROACH_ACCEL_PENALTY_MAX, self.params
+      ) / 100.0
+      self.lead_approach_accel_penalty.set_max_penalty(lead_approach_max_penalty)
 
     if len(sm['carControl'].orientationNED) == 3:
       accel_coast = get_coast_accel(sm['carControl'].orientationNED[1])

@@ -4,7 +4,6 @@ import pytest
 
 from cereal import log
 from openpilot.selfdrive.controls.lib.longitudinal_planner import (
-  LEAD_APPROACH_ACCEL_PENALTY,
   LeadApproachAccelPenalty,
   is_lead_approach_detected,
 )
@@ -41,16 +40,30 @@ def test_lead_approach_detected():
 
 
 def test_lead_approach_penalty_only_reduces_positive_accel():
-  penalty = LeadApproachAccelPenalty(0.05)
+  penalty = LeadApproachAccelPenalty(0.05, 0.10)
   penalty.blend = 1.0
 
-  assert penalty.apply(1.0) == pytest.approx(1.0 - LEAD_APPROACH_ACCEL_PENALTY)
+  assert penalty.apply(1.0) == pytest.approx(0.9)
   assert penalty.apply(0.0) == 0.0
   assert penalty.apply(-1.0) == -1.0
 
 
+def test_lead_approach_penalty_can_be_changed_live():
+  penalty = LeadApproachAccelPenalty(0.05, 0.10)
+  penalty.blend = 1.0
+
+  penalty.set_max_penalty(0.25)
+  penalty.update(True)
+
+  assert penalty.apply(1.0) == pytest.approx(0.895)
+
+  for _ in range(29):
+    penalty.update(True)
+  assert penalty.apply(1.0) == pytest.approx(0.75)
+
+
 def test_lead_approach_penalty_timing():
-  penalty = LeadApproachAccelPenalty(0.05)
+  penalty = LeadApproachAccelPenalty(0.05, 0.10)
 
   # One second to ramp from no penalty to the full 10% reduction.
   for _ in range(20):
@@ -70,7 +83,7 @@ def test_lead_approach_penalty_timing():
 
 
 def test_lead_approach_penalty_retrigger_is_smooth():
-  penalty = LeadApproachAccelPenalty(0.05)
+  penalty = LeadApproachAccelPenalty(0.05, 0.10)
 
   for _ in range(20):
     penalty.update(True)
