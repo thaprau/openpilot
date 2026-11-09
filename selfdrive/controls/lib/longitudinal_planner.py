@@ -34,8 +34,11 @@ LEAD_APPROACH_MIN_DISTANCE = 12.0
 LEAD_APPROACH_MIN_DISTANCE_MARGIN = 12.0
 LEAD_APPROACH_DISTANCE_MARGIN_TIME = 8.0
 LEAD_APPROACH_ACCEL_PENALTY_MIN = 0
-LEAD_APPROACH_ACCEL_PENALTY_MAX = 30
+LEAD_APPROACH_ACCEL_PENALTY_MAX = 100
 LEAD_APPROACH_ACCEL_PENALTY_RATE = 0.10
+LEAD_APPROACH_ACCEL_MAX_MIN = -100
+LEAD_APPROACH_ACCEL_MAX_MAX = 200  # Off, matching ACCEL_MAX after conversion to m/s^2.
+LEAD_APPROACH_ACCEL_MAX_RATE = 0.5  # m/s^2 per second when changing the setting live
 LEAD_APPROACH_PENALTY_RAMP_IN = 1.0
 LEAD_APPROACH_PENALTY_HOLD = 2.0
 LEAD_APPROACH_PENALTY_RAMP_OUT = 2.0
@@ -97,10 +100,12 @@ def is_lead_approach_detected(v_ego, radar_state, personality):
 
 
 class LeadApproachAccelPenalty:
-  def __init__(self, dt, max_penalty):
+  def __init__(self, dt, max_penalty, max_accel=ACCEL_MAX):
     self.dt = dt
     self.max_penalty = float(np.clip(max_penalty, 0.0, 1.0))
     self.target_max_penalty = self.max_penalty
+    self.max_accel = float(np.clip(max_accel, LEAD_APPROACH_ACCEL_MAX_MIN / 100.0, LEAD_APPROACH_ACCEL_MAX_MAX / 100.0))
+    self.target_max_accel = self.max_accel
     self.blend = 0.0
     self.hold_timer = 0.0
 
@@ -115,10 +120,16 @@ class LeadApproachAccelPenalty:
   def set_max_penalty(self, max_penalty):
     self.target_max_penalty = float(np.clip(max_penalty, 0.0, 1.0))
 
+  def set_max_accel(self, max_accel):
+    self.target_max_accel = float(np.clip(max_accel, LEAD_APPROACH_ACCEL_MAX_MIN / 100.0, LEAD_APPROACH_ACCEL_MAX_MAX / 100.0))
+
   def update(self, detected):
     max_penalty_step = LEAD_APPROACH_ACCEL_PENALTY_RATE * self.dt
     max_penalty_error = self.target_max_penalty - self.max_penalty
     self.max_penalty += float(np.clip(max_penalty_error, -max_penalty_step, max_penalty_step))
+
+    max_accel_step = LEAD_APPROACH_ACCEL_MAX_RATE * self.dt
+    self.max_accel += float(np.clip(self.target_max_accel - self.max_accel, -max_accel_step, max_accel_step))
 
     if detected:
       self.hold_timer = LEAD_APPROACH_PENALTY_HOLD
@@ -135,10 +146,14 @@ class LeadApproachAccelPenalty:
     return self.blend
 
   def apply(self, accel):
-    if accel <= 0.0:
-      return accel
+    penalized_accel = accel * (1.0 - self.max_penalty * self.blend) if accel > 0.0 else accel
+    if self.max_accel >= LEAD_APPROACH_ACCEL_MAX_MAX / 100.0:
+      return penalized_accel
 
-    return accel * (1.0 - self.max_penalty * self.blend)
+    # Blend the cap from the original request, using the same approach timing as
+    # the percentage reduction. The more restrictive request wins at every step.
+    accel_cap = accel + self.blend * (self.max_accel - accel)
+    return min(penalized_accel, accel_cap)
 
 
 class LongitudinalPlanner(LongitudinalPlannerSP):
@@ -161,7 +176,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     lead_approach_max_penalty = get_sanitize_int_param(
       "LeadApproachAccelPenalty", LEAD_APPROACH_ACCEL_PENALTY_MIN, LEAD_APPROACH_ACCEL_PENALTY_MAX, self.params
     ) / 100.0
-    self.lead_approach_accel_penalty = LeadApproachAccelPenalty(self.dt, lead_approach_max_penalty)
+    lead_approach_max_accel = get_sanitize_int_param(
+      "LeadApproachAccelMax", LEAD_APPROACH_ACCEL_MAX_MIN, LEAD_APPROACH_ACCEL_MAX_MAX, self.params
+    ) / 100.0
+    self.lead_approach_accel_penalty = LeadApproachAccelPenalty(self.dt, lead_approach_max_penalty, lead_approach_max_accel)
     self.lead_approach_d_rel_filters = [FirstOrderFilter(0.0, LEAD_APPROACH_DISTANCE_FILTER_RC, self.dt, initialized=False) for _ in range(2)]
     self.lead_approach_v_rel_filters = [FirstOrderFilter(0.0, LEAD_APPROACH_V_REL_FILTER_RC, self.dt, initialized=False) for _ in range(2)]
     self.lead_approach_track_ids = [None, None]
@@ -226,6 +244,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         "LeadApproachAccelPenalty", LEAD_APPROACH_ACCEL_PENALTY_MIN, LEAD_APPROACH_ACCEL_PENALTY_MAX, self.params
       ) / 100.0
       self.lead_approach_accel_penalty.set_max_penalty(lead_approach_max_penalty)
+      lead_approach_max_accel = get_sanitize_int_param(
+        "LeadApproachAccelMax", LEAD_APPROACH_ACCEL_MAX_MIN, LEAD_APPROACH_ACCEL_MAX_MAX, self.params
+      ) / 100.0
+      self.lead_approach_accel_penalty.set_max_accel(lead_approach_max_accel)
 
     if len(sm['carControl'].orientationNED) == 3:
       accel_coast = get_coast_accel(sm['carControl'].orientationNED[1])

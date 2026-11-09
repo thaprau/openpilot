@@ -226,6 +226,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     {"DynamicExperimentalControl", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"LeadApproachAccelPenalty", {PERSISTENT | BACKUP, INT, "10"}},
+    {"LeadApproachAccelMax", {PERSISTENT | BACKUP, INT, "200"}},  // hundredths of m/s^2; 200 disables the cap
     {"BlindSpot", {PERSISTENT | BACKUP, BOOL, "0"}},
 
     // sunnypilot model params
