@@ -168,6 +168,10 @@ class ModularAssistiveDrivingSystem:
           self.events_sp.add(EventNameSP.lkasEnable)
 
     for be in CS.buttonEvents:
+      # Tesla right scroll down with the accelerator held is an enable-only shortcut.
+      if self.CP.brand == "tesla" and be.type == ButtonType.altButton2 and be.pressed:
+        if CS.gasPressed and not CS.brakePressed and not CS.steeringDisengage and not self.enabled:
+          self.events_sp.add(EventNameSP.lkasEnable)
       if be.type == ButtonType.cancel:
         if not self.selfdrive.enabled and self.selfdrive.enabled_prev:
           self.events_sp.add(EventNameSP.manualLongitudinalRequired)
