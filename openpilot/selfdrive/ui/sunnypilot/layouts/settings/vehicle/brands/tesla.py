@@ -26,7 +26,14 @@ class TeslaSettings(BrandSettings):
       param="TeslaMadsScreenButton",
       inline=False,
     )
-    self.items = [self.coop_steering_toggle, self.mads_screen_button]
+    self.mads_wheel_hold = toggle_item_sp(
+      tr("MADS Wheel Hold"),
+      tr("With MADS on and cruise in standby, press the accelerator and hold the right scroll wheel sideways for 1.5 seconds.") + " " +
+      tr("This enables steering without engaging cruise. Repeating the gesture will not turn steering off.") + "<br><br>" +
+      tr("Both wheels share one signal. Other sustained wheel inputs, including media adjustments, may also enable steering."),
+      param="TeslaMadsWheelHold",
+    )
+    self.items = [self.coop_steering_toggle, self.mads_screen_button, self.mads_wheel_hold]
 
   def update_settings(self):
     is_metric = ui_state.is_metric
@@ -52,6 +59,8 @@ class TeslaSettings(BrandSettings):
 
     has_vehicle_bus = ui_state.CP_SP is not None and bool(ui_state.CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS)
     self.mads_screen_button.set_visible(has_vehicle_bus)
+    self.mads_wheel_hold.set_visible(not has_vehicle_bus)
+    self.mads_wheel_hold.action_item.set_enabled(ui_state.is_offroad())
 
     mads_screen_button_desc = (
       f"{tr('Use a multi-finger press on the infotainment screen to toggle MADS.')} " +

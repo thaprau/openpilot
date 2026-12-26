@@ -9,7 +9,9 @@ from openpilot.cereal import log, custom
 
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
+from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.common.params import Params
+from openpilot.common.realtime import DT_CTRL
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
 
@@ -34,6 +36,7 @@ class ModularAssistiveDrivingSystem:
     self.active = False
     self.available = False
     self.lateral_mismatch_counter = 0
+    self.wheel_hold_wait = 0
     self.allow_always = False
     self.no_main_cruise = False
     self.selfdrive = selfdrive
@@ -116,6 +119,20 @@ class ModularAssistiveDrivingSystem:
              if ps.safetyModel not in IGNORED_SAFETY_MODES):
       self.lateral_mismatch_counter += 1
 
+  def update_wheel_hold(self, CS: structs.CarState):
+    # Panda and card timestamp the same 10 Hz frames on different clocks. Wait for a
+    # fresh lateral authorization while still held, never enable from a late reply.
+    sm = self.selfdrive.sm
+    if (not CS.canValid or not CS.gasPressed or CS.brakePressed or CS.steeringDisengage or CS.standstill or
+        CS.gearShifter != GearShifter.drive or CS.cruiseState.enabled or not CS.cruiseState.available or self.enabled or self.selfdrive.enabled):
+      self.wheel_hold_wait = 0
+    elif sm.updated['pandaStates'] and sm.valid['pandaStates'] and any(
+        ps.safetyModel == SafetyModel.tesla and ps.controlsAllowedLateral and not ps.controlsAllowed for ps in sm['pandaStates']):
+      self.events_sp.add(EventNameSP.lkasEnable)
+      self.wheel_hold_wait = 0
+    else:
+      self.wheel_hold_wait -= 1
+
   def update_events(self, CS: structs.CarState):
     if not self.selfdrive.enabled and self.enabled:
       if CS.standstill:
@@ -168,9 +185,11 @@ class ModularAssistiveDrivingSystem:
           self.events_sp.add(EventNameSP.lkasEnable)
 
     for be in CS.buttonEvents:
-      # Tesla right scroll down with the accelerator held is an enable-only shortcut.
-      if self.CP.brand == "tesla" and be.type == ButtonType.altButton2 and be.pressed:
-        if CS.gasPressed and not CS.brakePressed and not CS.steeringDisengage and not self.enabled:
+      # Tesla accelerator shortcuts (Vehicle CAN scroll or Party CAN hold) are enable-only.
+      if self.CP.brand == "tesla" and be.type == ButtonType.altButton2:
+        if self.CP_SP.flags & TeslaFlagsSP.MADS_WHEEL_HOLD:
+          self.wheel_hold_wait = int(0.25 / DT_CTRL) if be.pressed else 0
+        elif be.pressed and CS.gasPressed and not CS.brakePressed and not CS.steeringDisengage and not self.enabled:
           self.events_sp.add(EventNameSP.lkasEnable)
       if be.type == ButtonType.cancel:
         if not self.selfdrive.enabled and self.selfdrive.enabled_prev:
@@ -183,6 +202,9 @@ class ModularAssistiveDrivingSystem:
             self.events_sp.add(EventNameSP.lkasDisable)
         else:
           self.events_sp.add(EventNameSP.lkasEnable)
+
+    if self.wheel_hold_wait:
+      self.update_wheel_hold(CS)
 
     if not CS.cruiseState.available and not self.no_main_cruise:
       self.events.remove(EventName.buttonEnable)
